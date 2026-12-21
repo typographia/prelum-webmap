@@ -1,18 +1,31 @@
-//! The map from this engine back to `tex.web`.
+//! The map from this engine back to the WEB sources.
 //!
-//! Every function in the engine cites the `tex.web` line it transcribes, as
-//! `tex.web:19552` in a comment.  Those citations are the alignment with the
-//! reference: when `tex.web` changes, the text a citation points into changes
-//! with it, and this crate is what notices.
+//! Every function in the engine cites the WEB line it transcribes, as
+//! `tex.web:19552` or `pdftex.web:37518` in a comment.  Those citations are
+//! the alignment with the reference: when a source changes, the text a
+//! citation points into changes with it, and this crate is what notices.
 //!
 //! The unit of review is the *module*, not the line: a WEB module is the chunk
 //! that starts at a line beginning with `@ `, `@d`, `@f`, `@p`, `@*` or
 //! `@<name@>=`.  A citation points into the prose of a module and the code
 //! below it, so the module is what a reviewer reads when it changes.
 //!
-//! The check is content addressed.  The lock stores a digest of the module
-//! each citation names, so inserting a module above it does not raise a false
-//! alarm, and editing the module does.
+//! The check is content addressed.  Each reference file has its own lock of
+//! module digests, so `pdftex.web:37518` is checked against `pdftex.web` and
+//! never against `tex.web`'s line 37518: a citation can only be verified
+//! against the file it names.  Inserting a module above a citation does not
+//! raise a false alarm, and editing the module does.
+//!
+//! Only `.web` files are parsed ([`REFERENCES`]).  Change files such as
+//! `etex.ch` and the LuaTeX C sources have their own module structure, so a
+//! citation of theirs is recorded in the comment and not checked here; they
+//! are never silently compared against another file.
+
+/// The reference files whose citations are checked, in report order.
+///
+/// A `.web` file name is also the word a citation starts with, so `pdftex.web`
+/// cites as `pdftex.web:123`.
+pub const REFERENCES: [&str; 3] = ["tex.web", "pdftex.web", "xetex.web"];
 
 /// One WEB module: the line it starts on and its text.
 #[derive(Debug)]
@@ -23,14 +36,17 @@ pub struct Module<'a> {
     pub body: &'a str,
 }
 
-/// One `tex.web:N` citation: where it is and what it names.
+/// One citation: where it is and what it names.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Claim {
-    /// The Rust file, relative to the directory that was scanned.
+    /// The Rust file, relative to the directory that was scanned.  Empty for
+    /// a claim read from a string rather than a file.
     pub file: String,
     /// The 1-based line in that file.
     pub line: usize,
-    /// The `tex.web` line the citation names.
+    /// The reference file the citation names, one of [`REFERENCES`].
+    pub source: &'static str,
+    /// The line of that reference the citation names.
     pub cited: usize,
     /// The function the citation is in, when one was found above it.
     pub item: String,
@@ -107,7 +123,7 @@ pub fn digest(body: &str) -> u64 {
     hash
 }
 
-/// Every `tex.web:N` citation under `root`, sorted by file and line.
+/// Every citation under `root` of any reference in [`REFERENCES`], sorted.
 #[must_use]
 pub fn claims(root: &std::path::Path) -> Vec<Claim> {
     let mut out = Vec::new();
@@ -129,45 +145,79 @@ pub fn claims(root: &std::path::Path) -> Vec<Claim> {
                 let Ok(text) = std::fs::read_to_string(&path) else {
                     continue;
                 };
-                scan(&path, root, &text, &mut out);
+                let file = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                for mut claim in claims_in(&text) {
+                    claim.file = file.clone();
+                    out.push(claim);
+                }
             }
         }
     }
-    out.sort_by(|a, b| (a.file.as_str(), a.line, a.cited).cmp(&(b.file.as_str(), b.line, b.cited)));
+    out.sort_by(|a, b| {
+        (a.source, a.file.as_str(), a.line, a.cited).cmp(&(b.source, b.file.as_str(), b.line, b.cited))
+    });
     out
 }
 
-/// The citations of one file, with the function each one sits in.
-fn scan(path: &std::path::Path, root: &std::path::Path, text: &str, out: &mut Vec<Claim>) {
-    let file = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned();
+/// The citations in one chunk of Rust source, with `file` left empty.
+///
+/// A citation is `<file>.web:<line>`, and the name must stand on its own:
+/// the character before it may not be a letter, a digit, a dot or a dash, so
+/// `pdftex.web:37518` cites pdftex and never tex, and `mypdftex.web:1` cites
+/// nothing.
+#[must_use]
+pub fn claims_in(text: &str) -> Vec<Claim> {
+    let mut out = Vec::new();
     let mut item = String::new();
     for (index, line) in text.lines().enumerate() {
         if let Some(name) = function_name(line) {
             item = name;
         }
-        let mut rest = line;
-        while let Some(at) = rest.find("tex.web:") {
-            rest = &rest[at + "tex.web:".len()..];
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            if digits.is_empty() {
-                continue;
+        for source in REFERENCES {
+            for (cited, _) in citations_of(line, source) {
+                out.push(Claim {
+                    file: String::new(),
+                    line: index + 1,
+                    source,
+                    cited,
+                    item: item.clone(),
+                });
             }
-            let Ok(cited) = digits.parse() else {
-                continue;
-            };
-            out.push(Claim {
-                file: file.clone(),
-                line: index + 1,
-                cited,
-                item: item.clone(),
-            });
-            rest = &rest[digits.len()..];
         }
     }
+    out
+}
+
+/// Every `<source>:<digits>` in a line whose name stands on its own.
+fn citations_of(line: &str, source: &'static str) -> Vec<(usize, &'static str)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = line[from..].find(source) {
+        let start = from + at;
+        from = start + source.len();
+        // The name stands on its own: `mypdftex.web` and `xpdftex.web` are
+        // different words, and so is a path segment ending in the name.
+        let stands_alone = start == 0
+            || !line.as_bytes()[start - 1].is_ascii_alphanumeric()
+                && !matches!(line.as_bytes()[start - 1], b'.' | b'-' | b'_');
+        if !stands_alone {
+            continue;
+        }
+        let Some(rest) = line[from..].strip_prefix(':') else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let Ok(cited) = digits.parse() else {
+            continue;
+        };
+        out.push((cited, source));
+        from += 1 + digits.len();
+    }
+    out
 }
 
 /// The name of the function a line declares, if it declares one.
