@@ -226,3 +226,22 @@ fn a_pdftex_line_is_not_measured_against_tex_web() {
         );
     }
 }
+
+#[test]
+fn a_lock_round_trips_sorted_and_stable() {
+    let dir = std::env::temp_dir().join(format!("prelum-webmap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("roundtrip.lock");
+    let mut lock = BTreeMap::new();
+    lock.insert(300usize, 0x300u64);
+    lock.insert(10usize, 0x10u64);
+    lock.insert(200usize, 0x200u64);
+    write_lock(&path, "tex.web", &lock);
+    let first = std::fs::read_to_string(&path).expect("lock written");
+    assert_eq!(read_lock(&path), lock);
+    let lines: Vec<&str> = first.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines, ["10 0000000000000010", "200 0000000000000200", "300 0000000000000300"]);
+    write_lock(&path, "tex.web", &read_lock(&path));
+    assert_eq!(std::fs::read_to_string(&path).expect("lock rewritten"), first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
